@@ -2,54 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 autopilot.py — автономное движение МКР по карте CloudCompare .bin.
-Платформа: Raspberry Pi 4 + лидар Hokuyo (TCP) + плата RP2040-Zero с энкодерами
-(линейный — реальный угол руля δ; E80H — скорость колеса v и счётчик импульсов),
-JSON через /dev/ttyACM0.
+Платформа: Raspberry Pi 4 + Hokuyo (TCP) + RP2040-Zero (JSON /dev/ttyACM0).
 
-ЭТАП 3 — ПОЛНОЕ ИСПОЛЬЗОВАНИЕ ОДОМЕТРИИ
-
-  1) ЛОКАЛИЗАЦИЯ С ОДОМЕТРИЧЕСКИМ ПРЕДИКТОРОМ.
-     Между лидарными скан-метчингами поза предсказывается по показаниям энкодеров
-     (велосипедная модель): Δs = v_enc·dt, Δθ = Δs·tan(δ_enc)/L, мидпойнт-интегр.
-     ICP стартует не от «предыдущей позы + постоянная скорость», а от позы,
-     уже сдвинутой одометрией → устойчивый трекинг даже в крутых поворотах и
-     в коридорах с мало-фичей. Защита от телепортации сохранена.
-
-  2) РУЛЕНИЕ С ЭНКОДЕРОМ как «правдой».
-     Линейный энкодер даёт реальный угол колёс. Регулятор повторяет Brain.py:
-       • без свежей телеметрии руль НЕ движется (safety из Brain);
-       • V = clamp(|err_deg|·KP, V_MIN, V_MAX), мёртвая зона 1.5°;
-       • без движения вперёд руль также НЕ движется (нельзя крутить на месте).
-     Получили истинное контр-руление: при δ_des=0, а реально δ=+20°, привод
-     получит отрицательную команду и активно вернёт колёса в ноль.
-
-  3) ОСТАНОВКА И АРРИВАЛ.
-     Используется brake_until_stopped() как в Brain: тормозим, пока энкодер
-     не подтвердит реальный покой (|v|<0.025 м/с, удержание 0.3 с) или таймаут
-     8 с. Затем мягкое отпускание тормоза.
-
-  4) СИГНАЛЫ И ИХ КЭШИРОВАНИЕ.
-     Все записи в GPIO/PWM/DAC кэшируются — реально вызываются только при
-     смене значения. Это убрало дребезг тормозного серво в режиме покоя
-     (тормоз получает duty=0 один раз и больше не дёргается). Семантика —
-     строго как в Brain.py:
-        • Мотор: forward = INA=0/INB=1, ШИМ M12 10 кГц.
-        • Тормоз: серво 50 Гц, active=duty 5%, soft-release=2%, idle=0.
-        • Руль: signed voltage, +V → DIR=0+povorot_right (вправо по калибровке),
-                −V → DIR=1+povorot_left; DAC 0..2 В; START=STOP=0 всегда.
-
-УПРАВЛЕНИЕ ОКНОМ
-  Клик 1 — стартовая точка (уточнение позы)
-  Клик 2 — финиш (строится маршрут)
-  ПРОБЕЛ — старт движения
-  K/ESC  — killswitch (мгновенный аварийный стоп)
-  R      — сброс к Клику 1
-
-ЗАПУСК
-  python autopilot.py                       # реальный лидар + железо
-  python autopilot.py --map lines.bin
-  python autopilot.py --sim --start X Y DEG # симуляция: модель + синт. лидар
-                                            # и синтетические энкодеры
+Управление: Клик1 — старт, Клик2 — финиш, ПРОБЕЛ — ход, K/ESC — killswitch, R — сброс.
+Запуск: python autopilot.py [--map lines.bin] [--sim --start X Y DEG]
 """
 
 import sys
@@ -82,14 +38,11 @@ except Exception:
     HAS_SERIAL = False
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §1  КОНФИГУРАЦИЯ
-# ══════════════════════════════════════════════════════════════════════════════
+#  КОНФИГУРАЦИЯ
 
 MAP_FILE      = "lines.bin"
 MAP_STEP_M    = 0.05
 
-# ── Лидар ──
 LIDAR_IP      = "192.168.0.10"
 LIDAR_PORT    = 10940
 STEPS         = 1080
@@ -104,7 +57,6 @@ HEADER_LEN    = 32
 DATA_LEN      = STEPS * 3
 DECODE_MAX_MM = 60000
 
-# ── Габариты робота (м) ──
 ROBOT_WIDTH    = 0.560
 ROBOT_LENGTH   = 1.000
 WHEELBASE      = 0.727     # ← расстояние между осями колёс
@@ -115,7 +67,6 @@ FOOT_LONG_MAX  =  0.85
 FOOT_HALF_W    = ROBOT_WIDTH / 2
 CLEARANCE      = 1
 
-# ── Планировщик Hybrid A* ──
 PLAN_STEP        = 0.30
 PLAN_GRID_RES    = 0.20
 PLAN_TH_BINS     = 36
@@ -126,13 +77,11 @@ PLAN_DSTEER_PEN  = 0.40
 PLAN_MAX_NODES   = 250000
 DFIELD_RES       = 0.10
 
-# ── Следование (pure pursuit) ──
 LOOKAHEAD_MIN    = 0.6
 LOOKAHEAD_K      = 0.9
 LOOKAHEAD_MAX    = 2.0
 ARRIVAL_RADIUS_M = 0.45
 
-# ── Скорость (мощность мотора в %) ──
 MAX_MOTOR_DUTY   = 18.0         # ← главная настройка мощности (Brain duty 0..100)
 MIN_MOVE_DUTY    = 7.0          # минимальный ход чтобы можно было рулить
 SLOWDOWN_DIST    = 2.0
@@ -144,27 +93,22 @@ D_SLOW           = 1.2
 # Если мотор включён, но энкодер скорости долго не выдаёт движение → авария
 NO_MOVE_TIMEOUT_S = 1.5
 
-# ── Привод руля (как в новом Brain) ──
 STEER_DAC_MAX_V          = 2.0
 STEER_DAC_MIN_V          = 0.45
 STEER_DAC_KP_V_PER_DEG   = STEER_DAC_MAX_V / 45.0
 STEER_ANGLE_DEADBAND_DEG = 1.5
 
-# ── Тормоз ──
 BRAKE_DUTY_HARD  = 5.0          # %  ≈ 1000 мкс
 BRAKE_DUTY_SOFT  = 2.0          # %  ≈ 400  мкс
 
-# ── Стоп по энкодеру ──
 STOP_SPEED_EPS_M_S    = 0.025
 STOP_ZERO_HOLD_S      = 0.30
 STOP_BRAKE_TIMEOUT_S  = 8.0
 
-# ── Энкодеры/плата ──
 SENSOR_SERIAL_PORT     = "/dev/ttyACM0"
 SENSOR_SERIAL_BAUD     = 115200
 SENSOR_STALE_TIMEOUT_S = 0.60
 
-# ── Пины GPIO (как в Brain) ──
 PIN_BRAKE_PWM = 13
 PIN_DIR       = 17
 PIN_M12INA    = 18
@@ -179,11 +123,9 @@ PIN_NOISE     = 1
 PWM_MOTOR_HZ  = 10000
 PWM_BRAKE_HZ  = 50
 
-# ── Визуализация ──
 IMG_SIZE  = 900
 TRAIL_LEN = 4000
 
-# ── Симуляция ──
 SIM_HZ              = 25.0
 SIM_POSE_NOISE_XY   = 0.02
 SIM_POSE_NOISE_TH   = math.radians(0.6)
@@ -192,16 +134,7 @@ SIM_STEER_NOISE_DEG = 0.4
 SIM_LIDAR_BEAMS     = 300
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §2  ГЕОМЕТРИЯ
-#       forward(θ) = (-sinθ, cosθ);   left(θ) = (-cosθ, -sinθ)
-#       +δ_math = поворот ВЛЕВО (CCW)
-#
-#  КОНВЕНЦИИ УГЛА РУЛЯ:
-#    δ_math  — внутренняя (рад):  +влево, −вправо    [bicycle, pure pursuit]
-#    δ_enc   — с энкодера/Brain (град): +вправо, −влево, диапазон ±45°
-#  Перевод:   δ_enc = -degrees(δ_math)   ;   δ_math = -radians(δ_enc)
-# ══════════════════════════════════════════════════════════════════════════════
+#  ГЕОМЕТРИЯ
 
 def wrap_scalar(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
@@ -250,9 +183,7 @@ def integrate_bicycle(pose, ds, delta_math):
     return (x + ds * f[0], y + ds * f[1], wrap_scalar(th + dth))
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §3  ДЕКОДЕР ЛИДАРА  (проверенный, мм-в-мм; скользящее окно по 32-байт. смещ.)
-# ══════════════════════════════════════════════════════════════════════════════
+#  ДЕКОДЕР ЛИДАРА  (проверенный, мм-в-мм; скользящее окно по 32-байт. смещ.)
 
 def decode_3char(s):
     return ((ord(s[0]) - 0x30) << 12) | ((ord(s[1]) - 0x30) << 6) | (ord(s[2]) - 0x30)
@@ -298,9 +229,7 @@ def scan_to_xy(dist_mm):
     return np.column_stack([-d * np.sin(a), d * np.cos(a)]).astype(np.float64)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §4  КАРТА  +  ПОЛЕ РАССТОЯНИЙ
-# ══════════════════════════════════════════════════════════════════════════════
+#  КАРТА  +  ПОЛЕ РАССТОЯНИЙ
 
 def load_map(path):
     data = open(path, "rb").read()
@@ -371,9 +300,7 @@ def pose_collision_free(pose, dfield):
     return float(dfield.dist_at(wx, wy).min()) >= CLEARANCE
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §5  ЛОКАЛИЗАЦИЯ  (грубый перебор по клику → ICP с одометрическим предиктором)
-# ══════════════════════════════════════════════════════════════════════════════
+#  ЛОКАЛИЗАЦИЯ  (грубый перебор по клику → ICP с одометрическим предиктором)
 
 ICP_MAX_CORR    = 1.0
 ICP_ITER        = 25
@@ -448,16 +375,7 @@ def coarse_search(scan, center, kd, xy_radius, xy_step, hstep=INIT_HSTEP):
 
 
 class Localizer:
-    """
-    Грубый перебор по клику → трекинг с одометрическим предиктором + ICP +
-    защита от телепортации.
-
-    update(scan, odom_delta_s, odom_delta_theta):
-      • Предсказание: бицикл с одометрией (Δs, Δθ из энкодеров).
-      • ICP стартует с предсказанной позы.
-      • Если ICP сместил больше физически допустимого за dt — зажимаем (гейт).
-      • Накапливаем «плохие» кадры → восстановление (coarse_search вокруг последней).
-    """
+    """Грубый перебор по клику → ICP с одометрическим предиктором + защита от телепортации."""
     def __init__(self, kd, dt):
         self.kd = kd; self.dt = dt
         self.pose = None
@@ -520,22 +438,10 @@ class Localizer:
         return self.phase == "TRACK" and self.rmse is not None and self.rmse < BAD_RMSE
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §6  ОДОМЕТРИЯ С ЭНКОДЕРОВ  (Δs, Δθ за такт)
-# ══════════════════════════════════════════════════════════════════════════════
+#  ОДОМЕТРИЯ С ЭНКОДЕРОВ  (Δs, Δθ за такт)
 
 class EncoderOdometry:
-    """
-    Δs    — приращение пути (м) за dt, из v_enc (E80H) и dt.
-            Знак: считаем, что мы ездим только вперёд (движение вперёд → ds>0).
-    Δθ    — приращение курса (рад), считается по ВЕЛОСИПЕДНОЙ модели:
-              Δθ = Δs · tan(δ_math) / L,
-            где δ_math — реальный угол колёс с линейного энкодера.
-
-    Когда телеметрия не свежая или δ_enc=None: возвращаем нули → локализатор
-    деградирует до «постоянная поза» предсказания (но трекинг ICP всё равно
-    работает; просто без помощи одометрии).
-    """
+    """Δs и Δθ за такт из показаний энкодеров (велосипедная модель)."""
     def __init__(self):
         self.last_t = None
 
@@ -558,9 +464,7 @@ class EncoderOdometry:
         return ds, dth
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §7  ПЛАНИРОВЩИК Hybrid A*  (forward-only, ±35°, проверка отпечатка)
-# ══════════════════════════════════════════════════════════════════════════════
+#  ПЛАНИРОВЩИК Hybrid A*  (forward-only, ±35°, проверка отпечатка)
 
 class HybridAStar:
     def __init__(self, dfield):
@@ -626,9 +530,7 @@ def densify_path(path, step=0.1):
     return np.array(out)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §8  СЛЕДОВАНИЕ ПО ТРАЕКТОРИИ  (pure pursuit → δ_des_math)
-# ══════════════════════════════════════════════════════════════════════════════
+#  СЛЕДОВАНИЕ ПО ТРАЕКТОРИИ  (pure pursuit → δ_des_math)
 
 class PurePursuit:
     def __init__(self):
@@ -657,19 +559,10 @@ class PurePursuit:
         return float(np.clip(delta, -MAX_STEER, MAX_STEER)), look, near
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §9  ПРИВОД РУЛЯ — РЕГУЛЯТОР ПО ЭНКОДЕРУ  (логика Brain.py)
-# ══════════════════════════════════════════════════════════════════════════════
+#  ПРИВОД РУЛЯ — РЕГУЛЯТОР ПО ЭНКОДЕРУ  (логика Brain.py)
 
 class SteeringController:
-    """
-    δ_des (math, рад) + энкодер δ_enc (град, + = вправо) → команда DAC (V, signed).
-    + = подать на ВПРАВО (DIR=0, povorot_right). Логика 1-в-1 как в Brain.py:
-       • без свежей телеметрии — НЕ движемся (V=0);
-       • без движения вперёд — НЕ движемся (нельзя крутить на месте);
-       • |err_deg| ≤ 1.5° — стоп; колёса держатся механически;
-       • V = clamp(|err_deg|·KP, V_MIN, V_MAX); знак — по знаку err.
-    """
+    """δ_des (math, рад) + энкодер → команда DAC. Мёртвая зона 1.5°, без движения — не рулим."""
     def __init__(self):
         self.last_voltage_signed = 0.0
         self.last_error_deg = 0.0
@@ -710,9 +603,7 @@ class SteeringController:
         return v_signed
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §10  СКОРОСТЬ  (фактор замедления по препятствию, углу, у цели)
-# ══════════════════════════════════════════════════════════════════════════════
+#  СКОРОСТЬ  (фактор замедления по препятствию, углу, у цели)
 
 def forward_clearance(scan_xy, pose=None, kd=None, off_map_tol=0.15):
     """
@@ -753,9 +644,7 @@ def speed_factor(dist_to_goal, delta_des_math, fwd_clear):
     return clamp(f, 0.0, 1.0)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §11  МАЛЕНЬКАЯ ПЛАТА — JSON-телеметрия энкодеров через /dev/ttyACM0
-# ══════════════════════════════════════════════════════════════════════════════
+#  МАЛЕНЬКАЯ ПЛАТА — JSON-телеметрия энкодеров через /dev/ttyACM0
 
 class SmallBoardSerial:
     """Поток-читатель JSON-пакетов от RP2040-Zero (как small_board_reader в Brain)."""
@@ -847,16 +736,10 @@ class SimSmallBoard:
                 "age": 0.0, "fresh": True, "status": "sim"}
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §12  АППАРАТНЫЙ СЛОЙ  (кэшированные записи → нет дребезга тормоза)
-# ══════════════════════════════════════════════════════════════════════════════
+#  АППАРАТНЫЙ СЛОЙ  (кэшированные записи → нет дребезга тормоза)
 
 class Hardware:
-    """
-    Все записи в GPIO/PWM/DAC кэшируются и физически выполняются ТОЛЬКО при
-    реальной смене значения. Дребезг тормоза устранён: в покое serv-у задано
-    duty=0 один раз, повторные вызовы не идут.
-    """
+    """GPIO/PWM/DAC с кэшированием — физическая запись только при смене значения."""
     def __init__(self):
         self.dummy = not HAS_GPIO
         if self.dummy:
@@ -878,7 +761,7 @@ class Hardware:
         self._cache_motor_duty = 0.0
         self._cache_brake_duty = 0.0
 
-    # ── кэшированные примитивы ──
+
     def _gpio(self, pin, value):
         v = int(bool(value))
         if self._cache_gpio.get(pin) != v:
@@ -903,7 +786,7 @@ class Hardware:
             self.DAC.DAC8532_Out_Voltage(DAC8532.channel_A, v)
             self._cache_dac_v = v
 
-    # ── интерфейс ──
+
     def set_motor(self, forward_on, duty_percent):
         if self.dummy: return
         if forward_on and duty_percent > 0.0:
@@ -957,9 +840,7 @@ class Hardware:
         except Exception: pass
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §13  СОФТ-СТОП ПО ЭНКОДЕРУ  (как brake_until_stopped в Brain)
-# ══════════════════════════════════════════════════════════════════════════════
+#  СОФТ-СТОП ПО ЭНКОДЕРУ  (как brake_until_stopped в Brain)
 
 def brake_until_stopped(hw, board, poll_dt=0.02, on_tick=None):
     """
@@ -995,9 +876,7 @@ def brake_until_stopped(hw, board, poll_dt=0.02, on_tick=None):
     hw.set_brake(0.0)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §14  ИСТОЧНИК СКАНОВ: live / sim
-# ══════════════════════════════════════════════════════════════════════════════
+#  ИСТОЧНИК СКАНОВ: live / sim
 
 class LiveLidar:
     def __init__(self, ip=LIDAR_IP, port=LIDAR_PORT):
@@ -1096,9 +975,7 @@ class KinematicRobot:
                 wrap_scalar(self.th + float(np.random.normal(0, SIM_POSE_NOISE_TH))))
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §15  ВИЗУАЛИЗАЦИЯ
-# ══════════════════════════════════════════════════════════════════════════════
+#  ВИЗУАЛИЗАЦИЯ
 
 WIN = "MKR Autopilot"
 
@@ -1226,9 +1103,7 @@ class Visualizer:
         cv2.imshow(WIN, img)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  §16  ГЛАВНЫЙ ЦИКЛ
-# ══════════════════════════════════════════════════════════════════════════════
+#  ГЛАВНЫЙ ЦИКЛ
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1254,7 +1129,7 @@ def main():
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WIN, IMG_SIZE, IMG_SIZE)
 
-    # ── Источники ──
+
     sim_robot = None
     if args.sim:
         start = (tuple(args.start[:2]) + (math.radians(args.start[2]),)) if args.start \
@@ -1274,7 +1149,7 @@ def main():
         board = SmallBoardSerial(); board.start()
         print(f"Поток энкодеров запущен ({SENSOR_SERIAL_PORT}).")
 
-    # ── UI ──
+
     state = {"ui": "INIT_CLICK", "path": None, "goal": None, "init_click": None}
     running = False
     move_cmd_t = None        # время, с которого мотор включён (для no-move-таймаута)
@@ -1318,7 +1193,7 @@ def main():
         while True:
             t0 = time.perf_counter(); dt = max(t0 - t_prev, 1e-3); t_prev = t0
 
-            # ── Сканы ──
+
             scan = lidar.get_scan_xy()
             if scan is None or len(scan) < 20:
                 hw.set_motor(False, 0.0); hw.set_steer(0.0, allow=False)
@@ -1326,14 +1201,14 @@ def main():
                     break
                 continue
 
-            # ── Снимок энкодеров и одометрический инкремент ──
+
             snap = board.snapshot()
             v_enc = snap["speed_m_s"] if snap["fresh"] and snap["speed_m_s"] is not None else 0.0
             moving = abs(v_enc) > STOP_SPEED_EPS_M_S
             ds, dth = odom.step(snap, dt)
             last_odom = (ds, dth)
 
-            # ── Локализация с одометрическим предиктором ──
+
             if args.sim:
                 loc.pose = sim_robot.noisy_pose(); loc.rmse = 0.02; loc.phase = "TRACK"
             else:
@@ -1341,7 +1216,7 @@ def main():
                                    "READY", "RUNNING", "STOPPING", "ARRIVED", "NO_PATH"):
                     loc.update(scan, odom_ds=ds, odom_dth=dth)
 
-            # ── Машина состояний ──
+
             ui = state["ui"]
             if ui == "INIT_CLICK":
                 if state["init_click"] is not None:
@@ -1369,7 +1244,7 @@ def main():
                     print(f"  Маршрут: {len(raw_path)} сегм., "
                           f"{time.perf_counter() - tplan:.1f}s. ПРОБЕЛ — старт.")
 
-            # ── Управление ──
+
             look = None; delta_des = 0.0
             dist_goal = (math.hypot(loc.pose[0] - state["goal"][0],
                                     loc.pose[1] - state["goal"][1])
@@ -1461,7 +1336,7 @@ def main():
                                steer.last_voltage_signed,
                                allow_steer=(motor_duty > 0.0), dt=dt)
 
-            # ── Отрисовка ──
+
             vis.draw({
                 "pose": loc.pose, "scan_xy": scan, "path": state["path"],
                 "goal": state["goal"], "ui_state": state["ui"], "rmse": loc.rmse,
@@ -1474,7 +1349,7 @@ def main():
                 "odom": last_odom,
             })
 
-            # ── Клавиши ──
+
             key = cv2.waitKey(1) & 0xFF
             if key in (ord('k'), ord('K'), 27):
                 print("\n  KILLSWITCH")
